@@ -5,7 +5,8 @@ import { TapsterError } from "../../errors";
 import { protectionProblems } from "../../rulesets";
 import { readGit } from "../../clone";
 import { TOOLS, runPath } from "../../run";
-import { addOptions, addProject, addTarget, appStem, findApp, prepare, projectName } from "../../cli/add";
+import { addOptions, addProject, addTarget, appStem, prepare, projectName } from "../../cli/add";
+import { PROJECT_FILE } from "../../project-app";
 import { type HubEntry, binName, hubEntries, hubFacts } from "../../cli/hubpr";
 import type { AddView, CommitResult, DiffView, InspectView, ScanView, SyncView, Unpushed } from "../contract";
 import { changedPaths, checkRevision, digest, pushProblem, reviewClone, revisionOf } from "../git";
@@ -18,7 +19,8 @@ import { setupProblems } from "./status";
 import { AUTO_FILE, autoMode } from "../../cli/auto";
 
 const COMMIT_MESSAGE = "Release through the tapster hub";
-const TAPSTER_FILES = [".github/workflows/release.yml", AUTO_FILE, ".goreleaser.yaml", ".goreleaser.yml"];
+const LOCAL_COMMIT_MESSAGE = "commit local release configuration";
+const TAPSTER_FILES = [".github/workflows/release.yml", AUTO_FILE, ".goreleaser.yaml", ".goreleaser.yml", PROJECT_FILE];
 
 export function clonePath(path: unknown, home: string): string {
   if (typeof path !== "string" || !isAbsolute(path)) throw new TapsterError("that is not a full folder path", "Give the folder's full path, such as /Users/you/Developer/my-tool.");
@@ -128,10 +130,6 @@ async function inspect(c: Ctx): Promise<InspectView> {
   let name = projectName(repo);
   const entries = readdirSync(dir);
   let { kind, why } = projectKind(dir, entries);
-  if (kind === "app" && !findApp(dir)) {
-    kind = null;
-    why = "an Xcode project without a Sparkle feed (SUFeedURL ending in /releases/latest/download/<name>.xml)";
-  }
   if (kind === "bun") {
     const pkg = readSmall(join(dir, "package.json"));
     let parsed: unknown = null;
@@ -145,7 +143,7 @@ async function inspect(c: Ctx): Promise<InspectView> {
       why = "package.json has no bin entry, so there is no command to publish";
     }
   }
-  if (kind === null) throw new TapsterError(`tapster cannot publish ${repo} yet: it is ${why}`, "tapster publishes GoReleaser Go tools, Bun command line tools and Mac apps that update with Sparkle.");
+  if (kind === null) throw new TapsterError(`tapster cannot publish ${repo} yet: ${why}`, "Check the GoReleaser, Bun or Mac app build files.");
   const branch = branchOf(dir);
   const [project, facts, listed] = await Promise.all([gh.getRepo(repo), hubFacts(gh, hub).catch(() => null), hubEntries(gh, hub).catch(() => [])]);
   // An app the hub does not list beside the repository's packages is added as a package of its own.
@@ -269,35 +267,67 @@ const snapshot = (dir: string, files: string[]) => digest(files.map((f) => [f, r
 
 const filesBody = z.object({ path: z.string(), files: z.array(z.string()).min(1).max(10) }).strict();
 
-async function diff(c: Ctx): Promise<DiffView> {
-  const body = await readJson(c.req, filesBody);
-  const { login } = await me(c.s);
-  const dir = clonePath(body.path, c.s.deps.home);
-  cloneRepo(dir, login);
-  const out: DiffView["files"] = [];
-  for (const f of relFiles(body.files)) {
-    const before = await committed(dir, f);
-    const after = readSmall(join(dir, f));
-    out.push({ path: f, before, after, change: before === null ? "create" : after === null ? "remove" : before === after ? "same" : "update" });
+function localReleasePaths(dir: string, files: string[]) {
+  const allowed = new Set([...TAPSTER_FILES, ...goWorkflows(dir).map((w) => `.github/workflows/${w}`)]);
+  for (const file of files) {
+    if (!allowed.has(file)) throw new TapsterError(`${file} is outside the release configuration`, "Review the files listed by project setup.");
+    const parts = file.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const st = lstatSync(join(dir, ...parts.slice(0, i + 1)), { throwIfNoEntry: false });
+      if (st && (i === parts.length - 1 ? !st.isFile() || st.size > (1 << 20) : !st.isDirectory())) {
+        throw new TapsterError(`${file} cannot be reviewed`, "Use regular files and folders inside the clone.");
+      }
+    }
   }
+}
+
+async function fileChanges(dir: string, files: string[]): Promise<DiffView> {
+  const out = await Promise.all(files.map(async (path): Promise<DiffView["files"][number]> => {
+    const before = await committed(dir, path);
+    const after = readSmall(join(dir, path));
+    return { path, before, after, change: before === after ? "same" : before === null ? "create" : after === null ? "remove" : "update" };
+  }));
   return { files: out, snapshot: digest(out.filter((f) => f.change !== "same").map((f) => [f.path, f.after])) };
 }
 
+async function diff(c: Ctx): Promise<DiffView> {
+  const body = await readJson(c.req, filesBody.extend({ existing: z.boolean().optional() }));
+  const { login } = await me(c.s);
+  const dir = clonePath(body.path, c.s.deps.home);
+  cloneRepo(dir, login);
+  const files = relFiles(body.files);
+  if (body.existing) localReleasePaths(dir, files);
+  return fileChanges(dir, files);
+}
+
 async function commit(c: Ctx): Promise<CommitResult> {
-  const body = await readJson(c.req, filesBody.extend({ revision, snapshot: revision }));
+  const body = await readJson(c.req, filesBody.extend({ revision, snapshot: revision, existing: z.boolean().optional() }));
   const { gh, login } = await me(c.s);
   const dir = clonePath(body.path, c.s.deps.home);
   const repo = cloneRepo(dir, login);
   const files = relFiles(body.files);
   if (!c.s.deps.push) await checkPushOrigin(dir, repo);
   const live = await checkRevision(gh, dir, repo, body.revision);
-  if ((await changedPaths(dir, files, "commit")).length || snapshot(dir, files) !== body.snapshot) throw reviewClone();
-  const added = await git(dir, ["add", "--intent-to-add", "--", ...files], { user: true });
-  if (added.code !== 0) throw new TapsterError("git could not stage the files", "Run git status in the clone.");
-  const done = await git(dir, ["commit", "-m", COMMIT_MESSAGE, "--", ...files], { user: true, timeoutMs: 60_000 });
+  let newFiles = files;
+  if (body.existing) {
+    localReleasePaths(dir, files);
+    const reviewed = await fileChanges(dir, files);
+    if (reviewed.snapshot !== body.snapshot || reviewed.files.some((f) => f.change === "same")) throw reviewClone();
+    const conflicts = await changedPaths(dir, files, "commit-local");
+    if (conflicts.length) throw new TapsterError(`Git has different staged changes in ${conflicts.join(", ")}`, "Review the staged and working copies in Git before committing them together.");
+    newFiles = reviewed.files.filter((f) => f.change === "create").map((f) => f.path);
+  } else if ((await changedPaths(dir, files, "commit")).length || snapshot(dir, files) !== body.snapshot) {
+    throw reviewClone();
+  }
+  if (newFiles.length) {
+    const added = await git(dir, ["add", "--intent-to-add", "--", ...newFiles], { user: true });
+    if (added.code !== 0) throw new TapsterError("git could not stage the files", "Run git status in the clone.");
+  }
+  const message = body.existing ? LOCAL_COMMIT_MESSAGE : COMMIT_MESSAGE;
+  const done = await git(dir, ["commit", "-m", message, "--", ...files], { user: true, timeoutMs: 60_000 });
   const said = `${done.stdout}\n${done.stderr}`;
   if (done.code !== 0 && !/nothing to commit|no changes added/i.test(said)) {
-    throw new TapsterError("git could not commit", `Review git status and commit in a terminal: git commit -m "${COMMIT_MESSAGE}" -- ${files.join(" ")}`);
+    throw new TapsterError("git could not commit", `Review git status and commit in a terminal: git commit -m "${message}" -- ${files.join(" ")}`);
   }
   const next = await revisionOf(gh, dir, repo, live.target);
   if (next.remote !== live.remote || next.branch !== live.branch) throw reviewClone();

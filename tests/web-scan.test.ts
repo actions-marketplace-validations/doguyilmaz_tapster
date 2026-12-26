@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PROJECT_FILE } from "../src/project-app";
 import { type CloneFacts, cloneFacts, defaultRoots, insideHome, oneClonePerRepo, originRepo, projectKind, readSmall, scanClones, scanFolders } from "../src/web/scan";
 
 const base = mkdtempSync(join(tmpdir(), "scan-"));
@@ -47,6 +48,33 @@ test("the kind comes from which build files exist", () => {
   expect(projectKind(js, ["package.json", "bun.lock"]).kind).toBe("bun");
 });
 
+test("a declared Mac app takes precedence over a Bun CLI and invalid declarations stay visible", () => {
+  const dir = join(base, "custom-mac");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "package.json"), '{"name":"tool","bin":{"tool":"cli.ts"}}');
+  writeFileSync(join(dir, "bun.lock"), "{}");
+  const project = `version: 1
+app:
+  path: dist/Example.app
+  bundle_id: com.example.app
+  build: make app
+`;
+  const manifest = join(dir, PROJECT_FILE);
+  writeFileSync(manifest, project);
+  expect(projectKind(dir, readdirSync(dir))).toEqual({
+    kind: "app", why: null, declaredApp: { path: "dist/Example.app", bundleId: "com.example.app", architecture: "arm64" },
+  });
+  for (const path of ["/tmp/Example.app", "dist/../Example.app", "dist/not-an-app.zip"]) {
+    writeFileSync(manifest, project.replace("dist/Example.app", path));
+    expect(projectKind(dir, readdirSync(dir))).toEqual({ kind: null, why: `${PROJECT_FILE} has invalid app.path` });
+  }
+  rmSync(manifest);
+  symlinkSync(join(dir, "package.json"), manifest);
+  expect(projectKind(dir, readdirSync(dir)).why).toContain("not a regular file");
+  rmSync(manifest);
+  expect(projectKind(dir, readdirSync(dir))).toEqual({ kind: "bun", why: null });
+});
+
 test("the scan finds clones three levels down, skips noise and follows a symlinked root once", () => {
   const home = join(base, "home");
   clone(join(home, "Developer", "a"), "git@github.com:me/a.git", { "go.mod": "", ".goreleaser.yml": "" });
@@ -60,8 +88,17 @@ test("the scan finds clones three levels down, skips noise and follows a symlink
   const repos = found.map((f) => f.repo).sort();
   expect(repos).toEqual(["me/a", "me/b", "me/d", "them/theirs"]);
   expect(found.find((f) => f.repo === "me/a")!.kind).toBe("go");
-  expect(found.find((f) => f.repo === "me/d")!.path).toBe(join(home, "code", "d"));
+  expect(found.find((f) => f.repo === "me/d")!.path).toBe(realpathSync(join(base, "external", "d")));
   expect(insideHome(join(home, "code", "d"), home)).toBe(true);
+});
+
+test("an alias scanned before its clone still returns the real folder to setup", async () => {
+  const dir = join(base, "work", "example");
+  const alias = join(base, "example");
+  clone(dir, "https://github.com/me/example");
+  symlinkSync(dir, alias);
+  const { found } = await scanFolders([alias, dir]);
+  expect(found.map((f) => [f.repo, f.path])).toEqual([["me/example", realpathSync(dir)]]);
 });
 
 test("several clones of one repository make one row: the one on the default branch, then the one changed last", () => {
