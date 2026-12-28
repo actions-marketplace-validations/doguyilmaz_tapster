@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test";
-import { appleGate } from "../src/action/check";
+import { readFileSync } from "node:fs";
+import { parse } from "yaml";
+import { appleGate, sparkleGate } from "../src/action/check";
 import { macosCode } from "../src/config";
 import { cleanPath } from "../src/cli/paths";
 import { checkCertificate, checkP12, notaryArgs, notaryCheckError } from "../src/cli/apple";
+import { fillWorkflow, patchCertificateEnv, patchSparkleEnv } from "../src/cli/hubfiles";
 import { doneSteps, initSteps, privateHubError } from "../src/cli/init";
 import { parseConfig } from "../src/config";
 import { GitHubError, TapsterError } from "../src/errors";
+import pins from "../templates/pins.json" with { type: "json" };
 
 test("paths dropped from Finder or typed with ~ resolve", () => {
   expect(cleanPath("'/Users/me/My Keys/cert.p12' ", "/Users/me")).toBe("/Users/me/My Keys/cert.p12");
@@ -194,4 +198,41 @@ test("a backup is confirmed by yes in any case", async () => {
   expect(confirmed("YES")).toBe(true);
   expect(confirmed("y")).toBe(false);
   expect(confirmed("")).toBe(false);
+});
+
+test("a draft stops before macOS work while the hub lacks its Sparkle key", () => {
+  const app = (name: string, key: string) => `  - { name: ${name}, repo: o/${name}, kind: app, app: A.app, bundle_id: com.o.${name}, assets: { darwin-arm64: "A-{version}.app.tar.gz" }, dmg: { name: "A-{version}.dmg" }, sparkle: { key: ${key}, public_key: "${"A".repeat(43)}=" } }\n`;
+  const { packages } = parseConfig(`version: 1\ntap: o/tap\npackages:\n${app("one", "one")}${app("two", "two")}${app("three", "on")}`, "o");
+  const flow = 'with: { mode: sparkle, template: 2 }\nenv: { SPARKLE_KEY_ONE: "${{ secrets.SPARKLE_KEY_ONE }}" }\n';
+  const all = [item("one"), item("two"), { ...item("three"), resume: true }];
+  const held = sparkleGate(all, packages, flow);
+  expect(held.items.map((i) => i.package)).toEqual(["one", "three"]);
+  expect(held.failed.map((f) => f.name)).toEqual(["two"]);
+  expect(held.failed[0]!.error.reason).toBe("the hub does not hold the Sparkle key two, so it cannot publish two");
+  expect(held.failed[0]!.error.fix).toContain("tapster init --sparkle two");
+  expect(held.warnings.map((w) => w.name)).toEqual(["three"]);
+  const quiet = sparkleGate([], packages, flow);
+  expect([quiet.failed.length, quiet.warnings.map((w) => w.name)]).toEqual([0, ["two", "three"]]);
+  const block = "with:\n  mode: sparkle\nenv:\n  SPARKLE_KEY_ONE: x\n  SPARKLE_KEY_TWO: x\n  SPARKLE_KEY_ON: x\n";
+  expect(sparkleGate(all, packages, block)).toEqual({ items: all, failed: [], warnings: [] });
+  expect(sparkleGate(all, packages, block.replaceAll(/SPARKLE_KEY_[A-Z]+/g, '"$&"'))).toEqual({ items: all, failed: [], warnings: [] });
+  expect(sparkleGate(all, packages, "")).toEqual({ items: all, failed: [], warnings: [] });
+  const empty = sparkleGate(all, packages, block, { TAPSTER_SPARKLE_ONE: "false", TAPSTER_SPARKLE_TWO: "true" });
+  expect([empty.items.map((i) => i.package), empty.failed.map((f) => f.name)]).toEqual([["two", "three"], ["one"]]);
+  const turning = packages.map((p) => (p.name === "one" ? { ...p, sparkle: { ...p.sparkle!, next_key: "newer", next_public_key: `${"B".repeat(43)}=` } } : p)) as typeof packages;
+  const rotation = sparkleGate(all, turning, block);
+  expect([rotation.items, rotation.failed]).toEqual([all, []]);
+  expect(rotation.warnings.map((w) => w.error.reason)).toEqual(["the hub does not hold the next Sparkle key newer, so it cannot publish a one that ships with it"]);
+});
+
+test("the check step learns whether each Sparkle key is stored and never sees a key", () => {
+  const text = readFileSync("templates/hub/tapster.yml", "utf8");
+  const fill = (sparkle: string[], certificates: string[] = []) => fillWorkflow(text, pins, { sha: "f".repeat(40), tag: "v1.0.0" }, { sparkle, certificates });
+  const checkEnv = (flow: string) => (parse(flow) as { jobs: { check: { steps: { with?: { mode?: string }; env?: Record<string, string> }[] } } }).jobs.check.steps.find((s) => s.with?.mode === "check")!.env!;
+  const env = checkEnv(fill(["pix"], ["acme"]));
+  expect(env.TAPSTER_SPARKLE_PIX).toBe("${{ secrets.SPARKLE_KEY_PIX != '' }}");
+  expect(Object.values(env).filter((v) => v.includes("SPARKLE_KEY"))).toEqual(["${{ secrets.SPARKLE_KEY_PIX != '' }}"]);
+  expect(patchSparkleEnv(fill([], ["acme"]), ["pix", "ebb"])).toBe(fill(["pix", "ebb"], ["acme"]));
+  expect(patchSparkleEnv(fill(["pix", "ebb"]), ["ebb"])).toBe(fill(["ebb"]));
+  expect(patchCertificateEnv(fill(["pix"]), ["acme"])).toBe(fill(["pix"], ["acme"]));
 });
