@@ -15,13 +15,13 @@ import type { State } from "../../state";
 import { type HubEntry, type TagRef, hubEntries, hubFacts, installLink, releaseSecrets, tagAt, tagCommit, tagRefs } from "../../cli/hubpr";
 import type { AutoRunView, CommitView, FollowView, ProjectStatus, StatusView } from "../contract";
 import { type Ctx, type Routes, type Session, readJson } from "../server";
-import { changesRelease, highestTag, nextTag, skipFix, skipMarker, suggestBump, tagProblem } from "../status";
+import { BUMPS, changesRelease, highestTag, nextTag, skipFix, skipMarker, suggestBump, tagProblem } from "../status";
 import { configOf, fileAt } from "./config";
 import { type Pull, proposal } from "./entry";
 import { checkHub, hubRunList, me, startHubRun } from "./hub";
 import { type HubChecks, hubChecks, reachOf, reachRoutes, stateOf } from "./reach";
-import { AUTO_FILE, autoMode } from "../../cli/auto";
-import { MAX_RELEASE_COMMITS } from "../../release";
+import { AUTO_FILE, autoMode, autoOutdated, takesBump } from "../../cli/auto";
+import { type BumpKind, MAX_RELEASE_COMMITS } from "../../release";
 
 const HOMEBREW_KEYS = ["notarize", "homebrew_casks", "brews", "scoops"];
 
@@ -194,6 +194,12 @@ type Start = { project: Promise<Repo>; tip: Promise<CommitView | null> };
 
 const begin = (gh: GitHub, repo: string, project = gh.getRepo(repo)): Start => ({ project: early(project), tip: early(commitAt(gh, repo, "HEAD")) });
 
+async function failedBuild(gh: GitHub, repo: string, workflow: string, tag: string): Promise<ProjectStatus["release"]["failedBuild"]> {
+  const runs = await gh.json<{ workflow_runs: { status: string; conclusion: string | null; html_url: string }[] }>("GET", `/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/runs?event=push&branch=${encodeURIComponent(tag)}&per_page=1`).catch(() => null);
+  const run = runs?.workflow_runs[0];
+  return run?.status === "completed" && run.conclusion && run.conclusion !== "success" ? { tag, url: run.html_url, conclusion: run.conclusion } : null;
+}
+
 async function projectStatus(sh: Shared, e: Listed, start: Start): Promise<ProjectStatus> {
   const { gh } = sh;
   // Read files at the same revision as the release decision, even if the branch moves during refresh.
@@ -220,7 +226,7 @@ async function projectStatus(sh: Shared, e: Listed, start: Start): Promise<Proje
             (err) => (err instanceof TapsterError ? { proposal: null, blocked: `${err.reason}. ${err.fix}` } : Promise.reject(err)),
           )
         : Promise.resolve({ proposal: null, blocked: null }),
-      read(AUTO_FILE).then(autoMode).catch(() => null),
+      read(AUTO_FILE).catch(() => null),
     ]),
   );
   const project = await start.project;
@@ -266,7 +272,8 @@ async function projectStatus(sh: Shared, e: Listed, start: Start): Promise<Proje
       }
     } catch { unverified = true; }
   }
-  const [goreleaser, workflow, keys, secrets, proposed, auto] = await reads;
+  const [goreleaser, workflow, keys, secrets, proposed, autoText] = await reads;
+  const auto = autoMode(autoText);
   const configP = early(
     e.state === "merged"
       ? Promise.all([sh.hubText, sh.facts]).then(([hubText, facts]) =>
@@ -276,7 +283,8 @@ async function projectStatus(sh: Shared, e: Listed, start: Start): Promise<Proje
         )
       : Promise.resolve(null),
   );
-  const [head, atHead, comparison, config, problems, state, facts, ownerId, checks, packages] = await Promise.all([headP, atHeadP, comparisonP, configP, problemsP, sh.state, sh.facts, sh.ownerId, sh.checks, sh.packages]);
+  const buildP = early(!drafts.length && highest && refs.some((r) => r.name === highest) && !releases.some((r) => r.tag_name === highest) ? failedBuild(gh, e.repo, e.workflow, highest) : Promise.resolve(null));
+  const [build, head, atHead, comparison, config, problems, state, facts, ownerId, checks, packages] = await Promise.all([buildP, headP, atHeadP, comparisonP, configP, problemsP, sh.state, sh.facts, sh.ownerId, sh.checks, sh.packages]);
   const pkg = packages.find((p) => p.name === e.name && p.repo.toLowerCase() === e.repo.toLowerCase());
   const waiting = draft && pkg ? waitingSiblings(pkg, packages, draft.tag_name.slice(1), draft.assets.map((a) => a.name)) : [];
   const published = state.packages[e.name] ?? [];
@@ -299,12 +307,14 @@ async function projectStatus(sh: Shared, e: Listed, start: Start): Promise<Proje
       ...(unverified ? { unverified: true } : {}),
       ...(drafts.length > 1 ? { multiple: true } : {}),
       ...(failure ? { failure } : {}),
+      ...(build ? { failedBuild: build } : {}),
       latest: latest ? { tag: latest.tag_name, url: latest.html_url, byHub: published.some((p) => p.tag === latest.tag_name && p.status === "published") } : null,
       draft: draft ? { id: draft.id, tag: draft.tag_name, url: draft.html_url, note: noteIn(draft.body), ...(waiting.length ? { waiting } : {}) } : null,
       highest,
       next: nextTag(highest),
       autoTag: auto === "daily" || auto === "push" || (auto !== "off" && keys.some((k) => k.title === "tapster tags")),
       auto,
+      ...(autoText && (auto === "daily" || auto === "push") && autoOutdated(autoText, auto, branch) ? { autoOutdated: true } : {}),
       atHead,
       ...(comparison.decision ? { decision: comparison.decision } : {}),
       ...(comparison.estimate && comparison.suggest ? { estimate: true } : {}),
@@ -369,12 +379,13 @@ async function statuses(sh: Shared, list: Listed[], started = begun(sh.gh, list)
 }
 
 async function status(c: Ctx): Promise<StatusView> {
-  const { gh: direct, login } = await me(c.s);
-  const hub = checkHub(c.url.searchParams.get("hub"), login);
-  const only = c.url.searchParams.get("repo");
-  const name = c.url.searchParams.get("name");
+  const { gh, login } = await me(c.s);
+  return readStatus(c.s, gh, checkHub(c.url.searchParams.get("hub"), login), login, c.url.searchParams.get("repo"), c.url.searchParams.get("name"));
+}
+
+export async function readStatus(s: Session, direct: GitHub, hub: string, login: string, only: string | null = null, name: string | null = null): Promise<StatusView> {
   if (only !== null && (!REPO.test(only) || only.split("/")[0]!.toLowerCase() !== login.toLowerCase())) throw new TapsterError(`${only} is not one of your repositories`, "Reload the page and try again.");
-  const gh = limited(direct, 8);
+  const gh = limited(direct, 32);
   // Packages share reads only within this status response. A refresh always checks GitHub again.
   const reads = new Map<string, Promise<unknown>>();
   const json = gh.json.bind(gh);
@@ -384,7 +395,7 @@ async function status(c: Ctx): Promise<StatusView> {
     reads.set(url, result);
     return result as Promise<T>;
   };
-  const sh = shared(c.s, gh, hub, login);
+  const sh = shared(s, gh, hub, login);
   const entries = await hubEntries(gh, hub, { text: sh.hubText, pulls: sh.pulls });
   if (only === null) return statuses(sh, entries, begun(gh, entries), entries);
   // Every package of the repository, each with its own state; name narrows the answer to one of them.
@@ -407,20 +418,24 @@ export async function hubProject(gh: GitHub, hub: string, repo: string, name?: s
 }
 
 // The project's latest commit, only while it is still the one the page showed.
-async function shownTip(c: Ctx, body: { hub: string; repo: string; sha: string }) {
-  const { gh, login } = await me(c.s);
-  const entry = await hubProject(gh, checkHub(body.hub, login), body.repo);
+async function shownTip(gh: GitHub, hub: string, body: { repo: string; sha: string }) {
+  const entry = await hubProject(gh, hub, body.repo);
   if (entry.paused) throw new TapsterError("Publishing is paused", "Resume the project before tagging.");
   const branch = (await gh.getRepo(entry.repo)).default_branch;
   const head = await headOf(gh, entry.repo, branch);
   if (!head) throw new TapsterError(`GitHub did not show the latest commit on ${branch}`, "Try again in a moment.");
-  if (head.sha !== body.sha) throw new TapsterError(`${branch} moved since this page read it`, `It now ends at ${head.sha.slice(0, 7)}, ${head.subject}. Check that commit, then click Release again.`);
-  return { gh, entry, branch, head };
+  if (head.sha !== body.sha) throw new TapsterError(`${branch} moved since this page read it`, `It now ends at ${head.sha.slice(0, 7)}, ${head.subject}. Check that commit, then release again.`);
+  return { entry, branch, head };
 }
 
 async function release(c: Ctx) {
   const body = await readJson(c.req, releaseBody);
-  const { gh, entry, branch, head } = await shownTip(c, body);
+  const { gh, login } = await me(c.s);
+  return tagRelease(gh, checkHub(body.hub, login), body);
+}
+
+export async function tagRelease(gh: GitHub, hub: string, body: { repo: string; tag: string; sha: string }) {
+  const { entry, branch, head } = await shownTip(gh, hub, body);
   const [refs, releases] = await Promise.all([tagRefs(gh, entry.repo), gh.listReleases(entry.repo)]).catch(() => {
     throw new TapsterError(`GitHub did not list the tags of ${entry.repo}`, "Try again in a moment. tapster releases only once it has checked the versions.");
   });
@@ -430,7 +445,7 @@ async function release(c: Ctx) {
   if (at === body.tag) return done;
   const pending = releases.find((r) => r.draft && TAG.test(r.tag_name));
   if (pending || releases.length >= 1000) throw new TapsterError(pending ? `Draft ${pending.tag_name} is still open` : "Could not verify every draft", "Review existing drafts before creating another tag.");
-  if (at) throw new TapsterError(`${branch} has nothing new since ${at}`, `Push the changes you want to release to ${branch}, then click Release again.`);
+  if (at) throw new TapsterError(`${branch} has nothing new since ${at}`, `Push the changes you want to release to ${branch}, then release again.`);
   const problem = tagProblem(body.tag, highestTag([...refs.map((r) => r.name), ...releases.map((r) => r.tag_name)]));
   if (problem) throw new TapsterError(`${body.tag} cannot be released`, `${problem}.`);
   try {
@@ -439,7 +454,7 @@ async function release(c: Ctx) {
     if (!(e instanceof GitHubError && e.status === 422)) throw e;
     const now = await gh.json<{ object: { sha: string; type?: string } }>("GET", `/repos/${entry.repo}/git/ref/tags/${encodeURIComponent(body.tag)}`).catch(() => null);
     if (now && (await tagCommit(gh, entry.repo, { sha: now.object.sha, type: now.object.type ?? "commit" })) === body.sha) return done;
-    throw new TapsterError(`${body.tag} already exists on ${entry.repo}`, "Pick the next version and click Release again.");
+    throw new TapsterError(`${body.tag} already exists on ${entry.repo}`, "Pick the next version and release again.");
   }
   return done;
 }
@@ -447,18 +462,27 @@ async function release(c: Ctx) {
 type AutoRun = { id: number; html_url: string; status: string; conclusion: string | null };
 const autoRunView = (r: AutoRun): AutoRunView => ({ id: r.id, url: r.html_url, status: r.status, conclusion: r.conclusion });
 
+async function autoRelease(c: Ctx): Promise<AutoRunView> {
+  const body = await readJson(c.req, releaseBody.omit({ tag: true }).extend({ bump: z.enum(BUMPS).optional() }));
+  const { gh, login } = await me(c.s);
+  return startAuto(gh, checkHub(body.hub, login), body);
+}
+
 // Starts the project's own automatic release workflow, which picks the version and tags it. A run that has not finished
 // reads the branch tip too, so it is followed instead of starting another.
-async function autoRelease(c: Ctx): Promise<AutoRunView> {
-  const { gh, entry, branch, head } = await shownTip(c, await readJson(c.req, releaseBody.omit({ tag: true })));
+export async function startAuto(gh: GitHub, hub: string, body: { repo: string; sha: string; bump?: BumpKind }): Promise<AutoRunView> {
+  const { entry, branch, head } = await shownTip(gh, hub, body);
   if (head.skip) throw new TapsterError(`the latest commit on ${branch} says ${head.skip}`, skipFix(branch, head));
-  const mode = autoMode(await readHubFile(gh, entry.repo, AUTO_FILE, head.sha));
+  const text = await readHubFile(gh, entry.repo, AUTO_FILE, head.sha);
+  const mode = autoMode(text);
   if (mode !== "daily" && mode !== "push") throw new TapsterError(`${entry.repo} has no automatic releases on ${branch}`, "Refresh the project, then choose a version yourself.");
+  if (body.bump && !takesBump(text!)) throw new TapsterError("This project's automatic workflow cannot take a version choice yet", "Update it in Release settings, merge the pull request, then release again.");
   const flow = `/repos/${entry.repo}/actions/workflows/${AUTO_FILE.split("/").at(-1)}`;
   const { workflow_runs } = await gh.json<{ workflow_runs: AutoRun[] }>("GET", `${flow}/runs?per_page=20`);
   const live = workflow_runs.find((r) => r.status !== "completed");
+  if (live && body.bump) throw new TapsterError("tapster auto is already running", "Wait for that run to finish, then choose the version again.");
   if (live) return autoRunView(live);
-  const started = await gh.json<{ workflow_run_id?: number } | null>("POST", `${flow}/dispatches`, { ref: branch, return_run_details: true });
+  const started = await gh.json<{ workflow_run_id?: number } | null>("POST", `${flow}/dispatches`, { ref: branch, return_run_details: true, ...(body.bump ? { inputs: { bump: body.bump } } : {}) });
   const id = started?.workflow_run_id;
   if (!id) throw new TapsterError("GitHub started tapster auto without naming its run", `Follow it under Actions on ${entry.repo}.`);
   return { id, url: `https://github.com/${entry.repo}/actions/runs/${id}`, status: "queued", conclusion: null };

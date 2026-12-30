@@ -1,5 +1,6 @@
 import { compareSemver, parseTag } from "../semver";
 import type { CommitView, ProjectStatus } from "./contract";
+import type { BumpKind } from "../release";
 
 export function highestTag(names: string[]): string | null {
   let best: string | null = null;
@@ -90,7 +91,7 @@ export function skipNote(branch: string, head: CommitView): string | null {
 }
 
 export const skipFix = (branch: string, head: CommitView) =>
-  `GitHub may not start the release workflow for a tag on that commit. Push a commit without it to ${branch}, then click Release again.${cleanParent(head)}`;
+  `GitHub may not start the release workflow for a tag on that commit. Push a commit without it to ${branch}, then release again.${cleanParent(head)}`;
 
 export type ProjectStepId = "setup" | "protect" | "entry" | "app" | "release" | "secrets";
 export type ProjectStep = { id: ProjectStepId; state: "done" | "open" | "wait" | "attention"; label: string };
@@ -108,6 +109,7 @@ export function releaseMode(s: ProjectStatus): { label: string; detail: string }
 export function projectUpdates(s: ProjectStatus): { id: string; label: string; detail: string; tone: "next" | "warn" }[] {
   if (s.unreadable) return [];
   const updates: ReturnType<typeof projectUpdates> = [];
+  if (s.release.autoOutdated) updates.push({ id: "workflow", label: "Workflow update", detail: "This tapster writes a newer tapster-auto.yml. Review it in Release settings.", tone: "next" });
   const changes = s.release.changes;
   if (changes && changes.commits > 0) updates.push({ id: "commits", label: "New commits", detail: `${plural(changes.commits, "commit")} on ${s.defaultBranch} since ${changes.since}. Documentation-only changes may not trigger an automatic release.`, tone: "next" });
   const config = s.config;
@@ -118,17 +120,29 @@ export function projectUpdates(s: ProjectStatus): { id: string; label: string; d
 }
 
 export function awaitingDraft(r: ProjectStatus["release"]): string | null {
-  if (!r.highest || r.draft || (r.atHead !== r.highest && r.changes?.since !== r.highest)) return null;
+  if (!r.highest || r.draft || r.failedBuild || (r.atHead !== r.highest && r.changes?.since !== r.highest)) return null;
   if (r.latest && compareSemver(parseTag(r.highest)!, parseTag(r.latest.tag)!) <= 0) return null;
   return r.highest;
 }
 
-// The version automatic mode would pick for commits it has not released. Only a full read of the branch history names it.
-export function pendingAuto(s: ProjectStatus): string | null {
+// The list with the rows of one repository read again: a row keeps its place, a new one goes last and a gone one leaves.
+export function withRows(list: ProjectStatus[], repo: string, rows: ProjectStatus[]): ProjectStatus[] {
+  const same = (a: ProjectStatus, b: ProjectStatus) => a.name === b.name && a.repo.toLowerCase() === b.repo.toLowerCase();
+  const kept = list.filter((x) => x.repo.toLowerCase() !== repo.toLowerCase() || rows.some((y) => same(x, y)));
+  return [...kept.map((x) => rows.find((y) => same(x, y)) ?? x), ...rows.filter((y) => !list.some((x) => same(x, y)))];
+}
+
+export const BUMPS = ["patch", "minor", "major"] as const;
+
+// The version automatic mode would pick for commits it has not released. Only a full read of the branch history names
+// it. approve: a breaking change, which automatic mode leaves to the owner.
+export function pendingAuto(s: ProjectStatus): { tag: string; kind: BumpKind; approve: boolean } | null {
   const r = s.release;
   if (s.unreadable || s.paused || !s.setup.ok || r.unavailable || r.unverified || (r.auto !== "daily" && r.auto !== "push")) return null;
-  if (!r.suggest || r.estimate || r.draft || r.atHead || r.head?.skip || awaitingDraft(r)) return null;
-  return bumps(r.highest)[r.suggest.kind];
+  if (!r.head || r.head.skip || r.estimate || r.draft || r.atHead || awaitingDraft(r)) return null;
+  const approve = !r.suggest && (r.decision?.startsWith("Breaking changes need") ?? false);
+  const kind = approve ? "major" : r.suggest?.kind ?? (r.highest || r.decision ? null : "patch");
+  return kind ? { tag: bumps(r.highest)[kind], kind, approve } : null;
 }
 
 export function projectSteps(s: ProjectStatus): ProjectStep[] {
@@ -147,12 +161,13 @@ export function projectSteps(s: ProjectStatus): ProjectStep[] {
     if (r.draft?.note) return step("attention", `Fix the draft ${r.draft.tag}`);
     if (r.draft?.waiting?.length) return step("wait", `${r.draft.tag} waits for ${r.draft.waiting.join(" and ")}`);
     if (r.draft) return step("wait", `The hub publishes ${r.draft.tag} next`);
+    if (r.failedBuild && r.atHead) return step("attention", `The build of ${r.failedBuild.tag} failed`);
     if (r.head?.skip && (!r.atHead || tagged)) return step("open", `Push a commit without ${r.head.skip}`);
     if (tagged) return step("wait", `Tagged ${r.highest}; awaiting draft`);
-    if (r.changes && r.changes.commits > 0) return step("open", automatic ? (pending ? `${pending} is waiting` : `New commits on ${s.defaultBranch}`) : releaseLabel);
+    if (r.changes && r.changes.commits > 0) return step("open", automatic ? (pending ? pending.approve ? `Approve ${pending.tag}` : `${pending.tag} is waiting` : `New commits on ${s.defaultBranch}`) : releaseLabel);
     if (r.latest?.byHub) return step("done", `Published ${r.latest.tag}`);
     if (r.atHead) return step("done", `Nothing new since ${r.atHead}`);
-    return step("open", releaseLabel);
+    return step("open", pending ? `${pending.tag} is waiting` : releaseLabel);
   })();
   const steps: ProjectStep[] = [
     { id: "setup", state: s.setup.ok ? "done" : "open", label: "Set up the release workflow" },
