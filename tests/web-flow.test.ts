@@ -129,6 +129,7 @@ test("hub files are previewed, then written in one commit that removes the old w
     ["tapster.yml", "create"],
     [".tapster/state.json", "create"],
     [".github/workflows/tapster.yml", "create"],
+    [".github/workflows/tapster-auto.yml", "create"],
     [".github/workflows/tests.yml", "remove"],
   ]);
   expect(view.readme).toBe(true);
@@ -139,6 +140,13 @@ test("hub files are previewed, then written in one commit that removes the old w
   expect(files.has(".github/workflows/tests.yml")).toBe(false);
   expect(files.get(".github/workflows/tapster.yml")).toContain('cron: "7-59/15 * * * *"');
   expect((await hubView()).files.workflow).toBe("current");
+  const shared = files.get(".github/workflows/tapster-auto.yml")!;
+  files.delete(".github/workflows/tapster-auto.yml");
+  expect((await hubView()).files).toMatchObject({ workflow: "older", update: "needed" });
+  fake.get("octo/homebrew-tap")!.private = true;
+  expect((await hubView()).files.workflow).toBe("current");
+  fake.get("octo/homebrew-tap")!.private = false;
+  files.set(".github/workflows/tapster-auto.yml", shared);
 });
 
 const ownProjects = async () => ((await call("GET", "/api/projects?hub=octo/homebrew-tap")).data as unknown as RepositoriesView).projects;
@@ -197,7 +205,7 @@ test("a new tap starts empty, gets protected and receives tapster's README as it
   expect((await call("POST", "/api/hub/protect", { hub: "octo/homebrew-fresh" })).status).toBe(200);
   const body = { hub: "octo/homebrew-fresh", every: null, remove: [], readme: false };
   const preview = (await call("POST", "/api/hub/files/preview", body)).data as unknown as FilesView;
-  expect(preview.files.map((f) => f.path)).toEqual(["tapster.yml", ".tapster/state.json", "README.md", ".github/workflows/tapster.yml"]);
+  expect(preview.files.map((f) => f.path)).toEqual(["tapster.yml", ".tapster/state.json", "README.md", ".github/workflows/tapster.yml", ".github/workflows/tapster-auto.yml"]);
   expect((await call("POST", "/api/hub/files", { ...body, approval: (await call("POST", "/api/hub/files/preview", body)).data.approval })).data).toEqual({ result: "committed" });
   const files = fake.get("octo/homebrew-fresh")!.files!;
   expect(files.get("README.md")).toContain("brew trust octo/fresh");

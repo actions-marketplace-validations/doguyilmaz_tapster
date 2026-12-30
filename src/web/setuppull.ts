@@ -1,5 +1,6 @@
 import { GitHubError, TapsterError } from "../errors";
 import type { GitHub } from "../github";
+import { readHubFile } from "../hubcommit";
 import type { SetupPull } from "./contract";
 
 const BRANCH = "tapster-setup";
@@ -17,12 +18,18 @@ export async function setupPull(gh: GitHub, repo: string, base: string): Promise
   return p ? { url: p.html_url, number: p.number, head: p.head.sha } : null;
 }
 
-export async function openSetupPull(gh: GitHub, repo: string, hub: string, base: string, head: string, files: { path: string; content: string }[]): Promise<SetupPull> {
+// Whether a pull request changes this one file and to exactly this content.
+export async function onlyChanges(gh: GitHub, repo: string, pull: SetupPull, file: { path: string; content: string }): Promise<boolean> {
+  const changed = await gh.json<{ filename: string }[]>("GET", `/repos/${repo}/pulls/${pull.number}/files?per_page=2`);
+  return changed.length === 1 && changed[0]!.filename === file.path && (await readHubFile(gh, repo, file.path, pull.head)) === file.content;
+}
+
+export async function openSetupPull(gh: GitHub, repo: string, hub: string, base: string, head: string, files: { path: string; content: string }[], title = SETUP_MESSAGE): Promise<SetupPull> {
   const waiting = await setupPull(gh, repo, base);
   if (waiting) throw new TapsterError("an earlier setup pull request of this project is still open", `Merge or close ${waiting.url} first.`);
   const commit = await gh.json<{ tree: { sha: string } }>("GET", `/repos/${repo}/git/commits/${head}`);
   const tree = await gh.json<{ sha: string }>("POST", `/repos/${repo}/git/trees`, { base_tree: commit.tree.sha, tree: files.map((f) => ({ path: f.path, mode: "100644", type: "blob", content: f.content })) });
-  const { sha } = await gh.json<{ sha: string }>("POST", `/repos/${repo}/git/commits`, { message: SETUP_MESSAGE, tree: tree.sha, parents: [head] });
+  const { sha } = await gh.json<{ sha: string }>("POST", `/repos/${repo}/git/commits`, { message: title, tree: tree.sha, parents: [head] });
   try {
     await gh.json("POST", `/repos/${repo}/git/refs`, { ref: `refs/heads/${BRANCH}`, sha });
   } catch (e) {
@@ -33,7 +40,7 @@ export async function openSetupPull(gh: GitHub, repo: string, hub: string, base:
     await gh.json("PATCH", `/repos/${repo}/git/refs/heads/${BRANCH}`, { sha, force: true });
   }
   const body = [`These files let ${hub} publish the releases of ${repo}:`, "", ...files.map((f) => `- \`${f.path}\``)].join("\n");
-  const pr = await gh.json<{ number: number; html_url: string }>("POST", `/repos/${repo}/pulls`, { title: SETUP_MESSAGE, head: BRANCH, base, body });
+  const pr = await gh.json<{ number: number; html_url: string }>("POST", `/repos/${repo}/pulls`, { title, head: BRANCH, base, body });
   return { url: pr.html_url, number: pr.number, head: sha };
 }
 
